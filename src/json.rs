@@ -7,7 +7,9 @@ use crate::{Error, Fingerprints, Hash, insert, matcher, named_query};
 /// Select JSON objects at any depth by `field:<name>:<JSON value>`, or select
 /// values by `path:<dotted-glob>` (numeric segments index arrays). Object keys
 /// use TOML-style quoted segments. Object order and whitespace do not matter;
-/// array order does. Empty matches have a stable, non-null hash.
+/// array order does. `item:<array>:<field>:<JSON value>` selects only top-level
+/// objects in one root array, hashing a sorted multiset of canonical values,
+/// without their indices. Empty matches have a stable, non-null hash.
 pub fn fingerprint_json(source: &str, queries: &[impl AsRef<str>]) -> Result<Fingerprints, Error> {
     fingerprint_json_groups(source, &[queries]).map(|mut groups| groups.remove(0))
 }
@@ -18,7 +20,7 @@ pub(crate) fn fingerprint_json_groups(
 ) -> Result<Vec<Fingerprints>, Error> {
     let root: Value = serde_json::from_str(source)?;
     let mut values = BTreeMap::new();
-    collect(&root, "", &mut values);
+    let mut collected = false;
     groups
         .iter()
         .map(|queries| {
@@ -26,11 +28,19 @@ pub(crate) fn fingerprint_json_groups(
             for raw in *queries {
                 let raw = raw.as_ref();
                 // '=' in JSON string values is not an alias separator.
-                let (alias, query) = if raw.starts_with("field:") || raw.starts_with("path:") {
+                let (alias, query) = if raw.starts_with("field:")
+                    || raw.starts_with("path:")
+                    || raw.starts_with("item:")
+                {
                     (None, raw)
                 } else {
                     named_query(raw, false)?
                 };
+                // Item-only groups need no recursive path inventory.
+                if !query.starts_with("item:") && !collected {
+                    collect(&root, "", &mut values);
+                    collected = true;
+                }
                 let mut hash = Hash::new("json:values");
                 if let Some(pattern) = query.strip_prefix("path:") {
                     if pattern.is_empty() {
@@ -54,6 +64,33 @@ pub(crate) fn fingerprint_json_groups(
                             add(&mut hash, path, value)?;
                         }
                     }
+                } else if let Some(item) = query.strip_prefix("item:") {
+                    let (array, predicate) = item.split_once(':').ok_or_else(|| invalid(raw))?;
+                    let (field, expected) =
+                        predicate.split_once(':').ok_or_else(|| invalid(raw))?;
+                    if array.is_empty() || field.is_empty() {
+                        return Err(invalid(raw));
+                    }
+                    let expected: Value = serde_json::from_str(expected)?;
+                    let mut selected = Vec::new();
+                    if let Some(value) = root.get(array) {
+                        let items = value.as_array().ok_or_else(|| Error::Query {
+                            query: raw.into(),
+                            reason: format!("item query root member {array:?} must be an array"),
+                        })?;
+                        for value in items {
+                            if value.as_object().and_then(|object| object.get(field))
+                                == Some(&expected)
+                            {
+                                selected.push(serde_json::to_string(&canonical(value))?);
+                            }
+                        }
+                    }
+                    selected.sort();
+                    hash = Hash::new("json:items");
+                    for value in selected {
+                        hash.field(&value);
+                    }
                 } else {
                     return Err(invalid(raw));
                 }
@@ -70,7 +107,7 @@ pub(crate) fn fingerprint_json_groups(
 fn invalid(query: &str) -> Error {
     Error::Query {
         query: query.into(),
-        reason: "expected path:<dotted-glob> or field:<name>:<JSON-value>".into(),
+        reason: "expected path:<dotted-glob>, field:<name>:<JSON-value> or item:<array>:<field>:<JSON-value>".into(),
     }
 }
 fn add(hash: &mut Hash, path: &str, value: &Value) -> Result<(), Error> {

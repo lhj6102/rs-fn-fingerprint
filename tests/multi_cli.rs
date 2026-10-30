@@ -362,3 +362,36 @@ fn existing_single_mode_digest_vectors_do_not_change() {
         "sha256:db88557ad323b27fa88feada9f682e7d4624c1688d179a37fad6c965f10e8aff\n"
     );
 }
+
+#[test]
+fn item_queries_work_in_multi_without_outer_array_order_dependencies() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let args = [
+        "multi",
+        "--combine",
+        "--json",
+        "data.json",
+        "owned=item:families:skillId:42",
+    ];
+    fs::write(
+        cwd.join("data.json"),
+        r#"{"families":[{"skillId":42,"value":1},{"skillId":43,"nested":{"skillId":42}}]}"#,
+    )
+    .unwrap();
+    let before = success(run(cwd, &args));
+    fs::write(
+        cwd.join("data.json"),
+        r#"{"families":[{"skillId":43,"nested":{"skillId":42}},{"skillId":42,"value":1}]}"#,
+    )
+    .unwrap();
+    assert_eq!(before, success(run(cwd, &args)));
+    fs::write(
+        cwd.join("data.json"),
+        r#"{"families":[{"skillId":43},{"skillId":42,"value":2}]}"#,
+    )
+    .unwrap();
+    assert_ne!(before, success(run(cwd, &args)));
+    let help = success(run(cwd, &["json", "--help"]));
+    assert!(help.contains("item:<array>:<field>:<JSON-value>"));
+}
