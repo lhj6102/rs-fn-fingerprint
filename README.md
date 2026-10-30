@@ -150,6 +150,7 @@ for data-only rules; an invalid source or an I/O error other than an allowed mis
 rs-fn-fingerprint json records.json 'field:id:42'
 rs-fn-fingerprint json records.json 'field:name:"ready"'
 rs-fn-fingerprint json records.json 'path:nodes.42' 'rows=path:rows.*'
+rs-fn-fingerprint json records.json 'item:families:skillId:49300'
 ```
 
 `field:<field-name>:<JSON-value>` selects every object at any depth with that
@@ -160,6 +161,23 @@ empty. Each query hashes sorted `(path, canonical JSON value)` pairs. Object key
 order and formatting do not matter; array order does. Empty matches have stable,
 non-null hashes. Aliases and `--combine` work as in the other modes. Invalid JSON
 or queries fail without partial output.
+
+`item:<array-name>:<field-name>:<JSON-value>` selects only the object elements of
+one named **root array** whose own top-level field equals the JSON value. For
+example, `item:families:skillId:49300` selects families with that skill id, never
+nested ownership or selector objects. Array and field names are literal, nonempty
+root-member keys, not paths or globs; `:` separates the names from the JSON value.
+The value may be any JSON value, including a quoted string with `:` or `=`.
+
+Item queries hash a **sorted multiset of canonical selected values**, with no array
+indices. Reordering the source array or changing an unselected element does not
+change the digest. Changing a selected element (including its nested content)
+does. Arrays *inside* selected elements retain their order. Multiple matches are
+all included, including duplicates; callers requiring a unique record must
+validate that constraint. Zero matches or a missing root array have a stable,
+non-null digest. A present non-array root member is an error. Aliases work, e.g.
+`family=item:families:skillId:49300`. Existing `field:` and `path:` digests keep
+their path-sensitive behavior unchanged.
 
 ## TOML queries
 

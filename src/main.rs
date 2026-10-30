@@ -26,7 +26,10 @@ enum Command {
     Rust(Input),
     /// Select tables by dotted key glob. Missing files are empty TOML.
     Toml(Input),
-    /// Select JSON objects by field equality or dotted path glob. Missing files are {}.
+    /// Select JSON objects by field equality, array item equality or dotted path glob.
+    #[command(
+        after_help = "JSON QUERIES: field:<field>:<JSON-value> | path:<dotted-glob> | item:<array>:<field>:<JSON-value>\nitem selects elements of one named root array by their top-level field. It hashes canonical values without array indices; matching order does not matter. Missing arrays yield an empty match; a present non-array is an error. Missing files are {}."
+    )]
     Json(Input),
     /// Hash raw bytes as-is. Missing files are empty bytes.
     File(FileInput),

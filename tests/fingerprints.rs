@@ -543,3 +543,109 @@ fn helpers_referenced_only_inside_vec_macros_are_one_hop_inputs() {
         fingerprint_rust(&source.replace("{ 1 }", "{ 2 }"), &queries, false).unwrap()
     );
 }
+
+#[test]
+fn json_items_ignore_outer_order_but_hash_only_the_owned_record() {
+    use rs_fn_fingerprint::fingerprint_json;
+    let source = r#"{"families":[{"skillId":42,"values":[1,2]},{"skillId":43,"nested":{"skillId":42}}],"other":[{"skillId":42}]}"#;
+    let queries = ["item:families:skillId:42", "owned=item:families:skillId:42"];
+    let before = fingerprint_json(source, &queries).unwrap();
+    assert_eq!(before[queries[0]], before["owned"]);
+    let reordered =
+        r#"{"families":[{"nested":{"skillId":42},"skillId":43},{"values":[1,2],"skillId":42}]}"#;
+    assert_eq!(before, fingerprint_json(reordered, &queries).unwrap());
+    assert_eq!(
+        before,
+        fingerprint_json(
+            &source.replace("\"skillId\":43", "\"skillId\":44"),
+            &queries
+        )
+        .unwrap()
+    );
+    assert_ne!(
+        before,
+        fingerprint_json(&source.replace("[1,2]", "[2,1]"), &queries).unwrap()
+    );
+    let nested_only = r#"{"families":[{"skillId":43,"nested":{"skillId":42}}]}"#;
+    assert_eq!(
+        fingerprint_json(nested_only, &queries).unwrap(),
+        fingerprint_json("{}", &queries).unwrap()
+    );
+}
+
+#[test]
+fn json_items_include_zero_multiple_and_duplicate_matches_as_a_multiset() {
+    use rs_fn_fingerprint::fingerprint_json;
+    let query = ["item:rows:id:42"];
+    let zero = fingerprint_json(
+        r#"{"rows":[null,42,{"id":43},{"nested":{"id":42}}]}"#,
+        &query,
+    )
+    .unwrap();
+    assert!(zero.values().all(Option::is_some));
+    assert_eq!(zero, fingerprint_json("{}", &query).unwrap());
+    let one = fingerprint_json(r#"{"rows":[{"id":42,"value":1}]}"#, &query).unwrap();
+    let multiple = fingerprint_json(
+        r#"{"rows":[{"id":42,"value":1},{"value":2,"id":42}]}"#,
+        &query,
+    )
+    .unwrap();
+    let reversed = fingerprint_json(
+        r#"{"rows":[{"id":42,"value":2},{"value":1,"id":42}]}"#,
+        &query,
+    )
+    .unwrap();
+    let duplicates = fingerprint_json(
+        r#"{"rows":[{"id":42,"value":1},{"id":42,"value":1}]}"#,
+        &query,
+    )
+    .unwrap();
+    assert_ne!(zero, one);
+    assert_ne!(one, multiple);
+    assert_eq!(multiple, reversed);
+    assert_ne!(duplicates, one);
+    assert_ne!(duplicates, multiple);
+}
+
+#[test]
+fn json_items_validate_array_types_names_and_json_values() {
+    use rs_fn_fingerprint::fingerprint_json;
+    let source = r#"{"rows":[{"name":"a:b=c"}]}"#;
+    let result = fingerprint_json(
+        source,
+        &[
+            r#"item:rows:name:"a:b=c""#,
+            r#"alias=item:rows:name:"a:b=c""#,
+        ],
+    )
+    .unwrap();
+    assert_eq!(result[r#"item:rows:name:"a:b=c""#], result["alias"]);
+    for query in [
+        "item:",
+        "item:rows",
+        "item::id:42",
+        "item:rows::42",
+        "item:rows:id:not-json",
+    ] {
+        assert!(fingerprint_json(source, &[query]).is_err(), "{query}");
+    }
+    for source in [r#"{"rows":null}"#, r#"{"rows":{}}"#, r#"{"rows":42}"#] {
+        assert!(fingerprint_json(source, &["item:rows:id:42"]).is_err());
+    }
+}
+
+#[test]
+fn existing_json_field_and_path_digests_are_unchanged() {
+    use rs_fn_fingerprint::fingerprint_json;
+    let result = fingerprint_json(
+        r#"{"rows":[{"id":42,"value":3},{"id":43,"value":4}]}"#,
+        &["field:id:42", "path:rows.0"],
+    )
+    .unwrap();
+    for value in result.values() {
+        assert_eq!(
+            value.as_deref(),
+            Some("sha256:b15bfb65e526e75a38a20a2591d9bedc9560d0599496cd8a67c2dd68b1959910")
+        );
+    }
+}
