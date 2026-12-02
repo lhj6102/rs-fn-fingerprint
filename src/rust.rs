@@ -1,8 +1,10 @@
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 use quote::ToTokens;
-use syn::{Arm, Block, ImplItem, Item, Lit, ext::IdentExt, fold::Fold, visit::Visit};
+use syn::{Arm, Block, ImplItem, Item, Lit, ext::IdentExt, visit::Visit, visit_mut::VisitMut};
 
 use crate::{Error, Fingerprints, Hash, combine, insert, matcher, named_query};
 
@@ -25,7 +27,8 @@ pub(crate) fn fingerprint_rust_groups(
     groups: &[&[impl AsRef<str>]],
     allow_missing: bool,
 ) -> Result<Vec<Fingerprints>, Error> {
-    let file = StripDocs.fold_file(syn::parse_file(source)?);
+    let mut file = syn::parse_file(source)?;
+    StripDocs.visit_file_mut(&mut file);
     let mut index = Index::default();
     index.items(&file.items, &[]);
     index.assign_keys();
@@ -72,17 +75,24 @@ pub(crate) fn fingerprint_rust_groups(
                     if !glob.is_match(&function.definition.name) {
                         continue;
                     }
-                    let (key, tokens, references) = if let Some(literal) = &literal {
-                        let mut arms = Arms::default();
-                        arms.visit_block(function.body);
+                    let mut hash = Hash::new(if branch {
+                        "rust:branch"
+                    } else if literal.is_some() {
+                        "rust:arm"
+                    } else {
+                        "rust:fn"
+                    });
+                    let (key, references) = if let Some(literal) = &literal {
                         let selected: Vec<TokenStream> = if branch {
                             let mut branches = Branches {
                                 literal,
                                 selected: vec![],
                             };
-                            branches.visit_block(function.body);
+                            branches.visit_block(function.body());
                             branches.selected
                         } else {
+                            let mut arms = Arms::default();
+                            arms.visit_block(function.body());
                             arms.arms
                                 .into_iter()
                                 .filter(|arm| literal.matches(&arm.pat))
@@ -92,9 +102,9 @@ pub(crate) fn fingerprint_rust_groups(
                         if selected.is_empty() {
                             continue;
                         }
-                        let tokens = selected.iter().map(|tokens| tokens.to_string()).collect();
                         let mut references = References::default();
                         for tokens in selected {
+                            hash.field(&tokens.to_string());
                             // Parse selections as expressions/arms to retain the ordinary
                             // one-hop same-file reference rule.
                             if let Ok(arm) = syn::parse2::<Arm>(tokens.clone()) {
@@ -105,26 +115,12 @@ pub(crate) fn fingerprint_rust_groups(
                         }
                         (
                             format!("{}:{}", function.key, literal.label()),
-                            tokens,
-                            references.names,
+                            Cow::Owned(references.names),
                         )
                     } else {
-                        (
-                            function.key.clone(),
-                            vec![function.definition.tokens.clone()],
-                            function.definition.references.clone(),
-                        )
+                        hash.field(function.definition.tokens());
+                        (function.key.clone(), Cow::Borrowed(function.references()))
                     };
-                    let mut hash = Hash::new(if branch {
-                        "rust:branch"
-                    } else if literal.is_some() {
-                        "rust:arm"
-                    } else {
-                        "rust:fn"
-                    });
-                    for tokens in tokens {
-                        hash.field(&tokens);
-                    }
                     let mut helpers: Vec<_> = references
                         .iter()
                         .filter_map(|name| helpers.get(name.as_str()))
@@ -138,7 +134,7 @@ pub(crate) fn fingerprint_rust_groups(
                             continue;
                         }
                         hash.field(&helper.path);
-                        hash.field(&helper.tokens);
+                        hash.field(helper.tokens());
                     }
                     insert(&mut matches, key, Some(hash.finish()))?;
                 }
@@ -180,19 +176,17 @@ fn invalid(query: &str) -> Error {
 
 struct StripDocs;
 
-impl Fold for StripDocs {
-    fn fold_attributes(&mut self, attrs: Vec<syn::Attribute>) -> Vec<syn::Attribute> {
-        attrs
-            .into_iter()
-            .filter(|attr| !attr.path().is_ident("doc"))
-            .map(|attr| self.fold_attribute(attr))
-            .collect()
+impl VisitMut for StripDocs {
+    fn visit_attributes_mut(&mut self, attrs: &mut Vec<syn::Attribute>) {
+        attrs.retain(|attr| !attr.path().is_ident("doc"));
+        for attr in attrs {
+            self.visit_attribute_mut(attr);
+        }
     }
 
-    fn fold_macro(&mut self, mut node: syn::Macro) -> syn::Macro {
+    fn visit_macro_mut(&mut self, node: &mut syn::Macro) {
         // syn deliberately leaves macro input opaque, including doc comments.
-        node.tokens = strip_doc_tokens(node.tokens);
-        node
+        node.tokens = strip_doc_tokens(std::mem::take(&mut node.tokens));
     }
 }
 
@@ -231,28 +225,68 @@ fn strip_doc_tokens(tokens: TokenStream) -> TokenStream {
     result
 }
 
-struct Definition {
+// Index names and paths eagerly, not normalized token strings for every item.
+// Repeated queries share the rendering of just the definitions they actually use.
+struct Definition<'a> {
     name: String,
     path: String,
-    tokens: String,
-    references: BTreeSet<String>,
+    node: &'a dyn ToTokens,
+    tokens: OnceCell<String>,
+}
+
+impl Definition<'_> {
+    fn tokens(&self) -> &str {
+        self.tokens
+            .get_or_init(|| self.node.to_token_stream().to_string())
+    }
+}
+
+enum Callable<'a> {
+    Free(&'a syn::ItemFn),
+    Method(&'a syn::ImplItemFn),
 }
 
 struct Function<'a> {
-    definition: Definition,
+    definition: Definition<'a>,
     key: String,
-    body: &'a Block,
+    node: Callable<'a>,
+    references: OnceCell<BTreeSet<String>>,
+}
+
+impl Function<'_> {
+    fn body(&self) -> &Block {
+        match self.node {
+            Callable::Free(f) => &f.block,
+            Callable::Method(m) => &m.block,
+        }
+    }
+
+    fn references(&self) -> &BTreeSet<String> {
+        self.references.get_or_init(|| {
+            let mut references = References::default();
+            match self.node {
+                Callable::Free(f) => references.visit_item_fn(f),
+                Callable::Method(m) => references.visit_impl_item_fn(m),
+            }
+            references.names
+        })
+    }
 }
 
 #[derive(Default)]
 struct Index<'a> {
     functions: Vec<Function<'a>>,
-    other: Vec<Definition>,
+    other: Vec<Definition<'a>>,
     occurrences: BTreeMap<String, usize>,
 }
 
 impl<'a> Index<'a> {
-    fn definition(&mut self, name: String, scope: &[String], tokens: &impl ToTokens) -> Definition {
+    fn definition(
+        &mut self,
+        name: String,
+        scope: &[String],
+        node: &'a dyn ToTokens,
+    ) -> Definition<'a> {
         let mut path = scope.to_vec();
         path.push(name.clone());
         let path = path.join("::");
@@ -266,8 +300,8 @@ impl<'a> Index<'a> {
             } else {
                 format!("{path}#{occurrence}")
             },
-            tokens: tokens.to_token_stream().to_string(),
-            references: BTreeSet::new(),
+            node,
+            tokens: OnceCell::new(),
         }
     }
 
@@ -275,11 +309,8 @@ impl<'a> Index<'a> {
         for item in items {
             match item {
                 Item::Fn(item) => {
-                    let mut definition =
+                    let definition =
                         self.definition(item.sig.ident.unraw().to_string(), scope, item);
-                    let mut references = References::default();
-                    references.visit_item_fn(item);
-                    definition.references = references.names;
                     LocalDefinitions {
                         index: self,
                         scope: vec![definition.path.clone()],
@@ -288,7 +319,8 @@ impl<'a> Index<'a> {
                     self.functions.push(Function {
                         definition,
                         key: String::new(),
-                        body: &item.block,
+                        node: Callable::Free(item),
+                        references: OnceCell::new(),
                     });
                 }
                 Item::Const(item) => {
@@ -331,14 +363,11 @@ impl<'a> Index<'a> {
                     for member in &item.items {
                         match member {
                             ImplItem::Fn(method) => {
-                                let mut definition = self.definition(
+                                let definition = self.definition(
                                     method.sig.ident.unraw().to_string(),
                                     &nested,
                                     method,
                                 );
-                                let mut references = References::default();
-                                references.visit_impl_item_fn(method);
-                                definition.references = references.names;
                                 LocalDefinitions {
                                     index: self,
                                     scope: vec![definition.path.clone()],
@@ -347,7 +376,8 @@ impl<'a> Index<'a> {
                                 self.functions.push(Function {
                                     definition,
                                     key: String::new(),
-                                    body: &method.block,
+                                    node: Callable::Method(method),
+                                    references: OnceCell::new(),
                                 });
                             }
                             ImplItem::Const(constant) => {
