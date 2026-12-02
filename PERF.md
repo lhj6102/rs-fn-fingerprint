@@ -6,7 +6,7 @@ files **materialized** in the corpus and no concurrent builds or other benchmark
 ```sh
 corpus=/path/to/lostbuilds-rs
 base=$(mktemp -d)
-git archive 8cdd2ad | tar -x -C "$base"
+git archive 947fcdd | tar -x -C "$base"
 cargo build --release --locked --manifest-path "$base/Cargo.toml" --target-dir "$base/build"
 cargo build --release --locked --target-dir target
 old="$base/build/release/rs-fn-fingerprint"; new=target/release/rs-fn-fingerprint
@@ -33,7 +33,7 @@ source files must also stay unchanged between runs.
 
 ## Results
 
-Release `8cdd2ad`, rustc 1.99.1, Intel Core Ultra 7 270K Plus, Linux/WSL2,
+Release `947fcdd`, rustc 1.99.1, Intel Core Ultra 7 270K Plus, Linux/WSL2,
 24 available CPUs. Corpus `f905df33` plus generated reviews: 17,110 calls,
 1,326 different argv, 1,420 distinct with resolved paths. Manifest SHA-256
 `72db16820d6c2da5b4baa4a40f01acfb12734140042504a13665ac72024f5238`.
