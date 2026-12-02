@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
+use serde_json_borrow::Value as Borrowed;
 
 use crate::{Error, Fingerprints, Hash, insert, matcher, named_query};
 
@@ -18,9 +19,21 @@ pub(crate) fn fingerprint_json_groups(
     source: &str,
     groups: &[&[impl AsRef<str>]],
 ) -> Result<Vec<Fingerprints>, Error> {
-    let root: Value = serde_json::from_str(source)?;
-    let mut values = BTreeMap::new();
-    let mut collected = false;
+    // Item selectors walk just one array. Avoid allocating owned map keys and
+    // strings for thousands of records that never contribute to a digest.
+    let items_only = groups
+        .iter()
+        .all(|queries| queries.iter().all(|q| q.as_ref().starts_with("item:")));
+    let root = if items_only {
+        match serde_json::from_str::<Borrowed>(source) {
+            Ok(root) => Document::Items(root),
+            // The original deserializer owns diagnostics, including their positions.
+            Err(_) => Document::Full(serde_json::from_str(source)?),
+        }
+    } else {
+        Document::Full(serde_json::from_str(source)?)
+    };
+    let mut values = None;
     groups
         .iter()
         .map(|queries| {
@@ -36,20 +49,25 @@ pub(crate) fn fingerprint_json_groups(
                 } else {
                     named_query(raw, false)?
                 };
-                // Item-only groups need no recursive path inventory.
-                if !query.starts_with("item:") && !collected {
-                    collect(&root, "", &mut values);
-                    collected = true;
-                }
                 let mut hash = Hash::new("json:values");
                 if let Some(pattern) = query.strip_prefix("path:") {
                     if pattern.is_empty() {
                         return Err(invalid(raw));
                     }
-                    let glob = matcher(pattern, raw)?;
-                    for (path, value) in &values {
-                        if glob.is_match(path) {
-                            add(&mut hash, path, value)?;
+                    let root = root.full();
+                    if pattern.split('.').all(bare_segment) {
+                        // Bare, literal segments have a unique canonical path. No glob
+                        // compilation or inventory of unrelated siblings is necessary.
+                        if let Some(value) = exact_path(root, pattern) {
+                            add(&mut hash, pattern, value)?;
+                        }
+                    } else {
+                        let glob = matcher(pattern, raw)?;
+                        let values = values.get_or_insert_with(|| inventory(root));
+                        for (path, value) in values.iter() {
+                            if glob.is_match(path) {
+                                add(&mut hash, path, value)?;
+                            }
                         }
                     }
                 } else if let Some(field) = query.strip_prefix("field:") {
@@ -58,7 +76,8 @@ pub(crate) fn fingerprint_json_groups(
                         return Err(invalid(raw));
                     }
                     let expected: Value = serde_json::from_str(expected)?;
-                    for (path, value) in &values {
+                    let values = values.get_or_insert_with(|| inventory(root.full()));
+                    for (path, value) in values.iter() {
                         if value.as_object().and_then(|object| object.get(field)) == Some(&expected)
                         {
                             add(&mut hash, path, value)?;
@@ -72,20 +91,7 @@ pub(crate) fn fingerprint_json_groups(
                         return Err(invalid(raw));
                     }
                     let expected: Value = serde_json::from_str(expected)?;
-                    let mut selected = Vec::new();
-                    if let Some(value) = root.get(array) {
-                        let items = value.as_array().ok_or_else(|| Error::Query {
-                            query: raw.into(),
-                            reason: format!("item query root member {array:?} must be an array"),
-                        })?;
-                        for value in items {
-                            if value.as_object().and_then(|object| object.get(field))
-                                == Some(&expected)
-                            {
-                                selected.push(serde_json::to_string(&canonical(value))?);
-                            }
-                        }
-                    }
+                    let mut selected = root.select(array, field, &expected, raw)?;
                     selected.sort();
                     hash = Hash::new("json:items");
                     for value in selected {
@@ -104,6 +110,69 @@ pub(crate) fn fingerprint_json_groups(
         })
         .collect()
 }
+enum Document<'a> {
+    Items(Borrowed<'a>),
+    Full(Value),
+}
+
+// Borrowed objects are vectors (including repeated keys); serde_json::Value
+// keeps the LAST value of a duplicate key, at every level.
+fn member<'a, 's>(value: &'a Borrowed<'s>, key: &str) -> Option<&'a Borrowed<'s>> {
+    value
+        .as_object()?
+        .as_vec()
+        .iter()
+        .rev()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v)
+}
+
+impl Document<'_> {
+    fn full(&self) -> &Value {
+        match self {
+            Self::Full(root) => root,
+            Self::Items(_) => unreachable!("non-item query"),
+        }
+    }
+
+    fn select(
+        &self,
+        array: &str,
+        field: &str,
+        expected: &Value,
+        raw: &str,
+    ) -> Result<Vec<String>, Error> {
+        let wrong_type = || Error::Query {
+            query: raw.into(),
+            reason: format!("item query root member {array:?} must be an array"),
+        };
+        let mut selected = Vec::new();
+        match self {
+            Self::Items(root) => {
+                if let Some(rows) = member(root, array) {
+                    for row in rows.as_array().ok_or_else(wrong_type)? {
+                        if member(row, field).is_some_and(|v| Value::from(v) == *expected) {
+                            let mut value = Value::from(row);
+                            value.sort_all_objects();
+                            selected.push(serde_json::to_string(&value)?);
+                        }
+                    }
+                }
+            }
+            Self::Full(root) => {
+                if let Some(rows) = root.get(array) {
+                    for row in rows.as_array().ok_or_else(wrong_type)? {
+                        if row.get(field) == Some(expected) {
+                            selected.push(serde_json::to_string(&canonical(row))?);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(selected)
+    }
+}
+
 fn invalid(query: &str) -> Error {
     Error::Query {
         query: query.into(),
@@ -116,28 +185,38 @@ fn add(hash: &mut Hash, path: &str, value: &Value) -> Result<(), Error> {
     Ok(())
 }
 fn canonical(value: &Value) -> Value {
-    match value {
-        Value::Object(object) => {
-            let sorted: BTreeMap<_, _> = object
-                .iter()
-                .map(|(key, value)| (key.clone(), canonical(value)))
-                .collect();
-            serde_json::to_value(sorted).expect("JSON values serialize")
+    let mut value = value.clone();
+    value.sort_all_objects();
+    value
+}
+
+fn bare_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+fn exact_path<'a>(root: &'a Value, pattern: &str) -> Option<&'a Value> {
+    pattern.split('.').try_fold(root, |node, key| match node {
+        Value::Array(items) if key == "0" || !key.starts_with('0') => {
+            items.get(key.parse::<usize>().ok()?)
         }
-        Value::Array(array) => array.iter().map(canonical).collect(),
-        value => value.clone(),
-    }
+        Value::Object(map) => map.get(key),
+        _ => None,
+    })
+}
+
+fn inventory(root: &Value) -> BTreeMap<String, &Value> {
+    let mut values = BTreeMap::new();
+    collect(root, "", &mut values);
+    values
 }
 fn collect<'a>(value: &'a Value, path: &str, values: &mut BTreeMap<String, &'a Value>) {
     values.insert(path.into(), value);
     match value {
         Value::Object(object) => {
             for (key, value) in object {
-                let segment = if !key.is_empty()
-                    && key
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-                {
+                let segment = if bare_segment(key) {
                     key.clone()
                 } else {
                     serde_json::to_string(key).expect("JSON strings serialize")

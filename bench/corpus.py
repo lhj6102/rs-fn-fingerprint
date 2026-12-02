@@ -10,6 +10,7 @@ from pathlib import Path
 import random
 import re
 import resource
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -45,7 +46,7 @@ def distinct(calls):
     # both the verbatim argv (hashed!) and the identity of every resolved input.
     unique = {}
     for cwd, args in calls:
-        paths = tuple((cwd / args[i+1]).resolve() for i, arg in enumerate(args) if arg in MODES)
+        paths = tuple((cwd / args[i + 1]).resolve() for i, arg in enumerate(args) if arg in MODES)
         unique.setdefault((args, paths), (cwd, args))
     return list(unique.values())
 
@@ -86,17 +87,17 @@ def cpu():
 def bench(binary, calls, jobs, repeats, scratch):
     def rust_size(call):
         cwd, a = call
-        sizes = [(cwd / a[i+1]).stat().st_size for i, arg in enumerate(a)
-                 if arg == '--rust' and (cwd / a[i+1]).is_file()]
+        sizes = [(cwd / a[i + 1]).stat().st_size for i, arg in enumerate(a)
+                 if arg == '--rust' and (cwd / a[i + 1]).is_file()]
         return max(sizes, default=0)
 
     skills = sorted((c for c in calls if any(q.startswith('item:') for q in c[1])), key=rust_size)
-    cases = {'representative': skills[len(skills)//2], 'largest': max(calls, key=rust_size)}
+    cases = {'representative': skills[len(skills) // 2], 'largest': max(calls, key=rust_size)}
     for name, call in cases.items():
         checked(binary, call, scratch)  # filesystem warmup; always a fresh process
         walls = sorted(1000 * checked(binary, call, scratch)[0] for _ in range(repeats))
         print(name, call, f'Rust={rust_size(call)} bytes; mean={statistics.mean(walls):.3f} ms;',
-              f'p95={walls[math.ceil(.95*repeats)-1]:.3f} ms;',
+              f'p95={walls[math.ceil(.95 * repeats) - 1]:.3f} ms;',
               f'peak RSS={max(checked(binary, call, scratch, True)[1] for _ in range(5))} KiB', flush=True)
     random.Random(0).shuffle(calls)
     for n in [1, jobs]:
@@ -117,6 +118,59 @@ def compare(old, new, call, scratch):
     return a
 
 
+def modified_inputs(old, new, calls, scratch):
+    # Keep all path spellings stable across edits (they are hashed by multi).
+    cwd = Path(scratch) / 'edited'
+    cwd.mkdir()
+    fixtures = Path(__file__).resolve().parents[1] / 'tests' / 'fixtures'
+    for name in ('items.rs', 'tables.toml'):
+        shutil.copyfile(fixtures / name, cwd / name)
+    origin, args = next(c for c in calls if any(q.startswith('item:families:skillId:') for q in c[1]))
+    i = next(i for i, q in enumerate(args) if q.startswith('item:families:skillId:'))
+    shutil.copyfile(origin / args[i - 1], cwd / 'items.json')
+    call = (cwd, ('multi', '--combine', '--rust', 'items.rs', 'fn:separate',
+                  '--json', 'items.json', args[i], '--toml', 'tables.toml', 'settings.100'))
+
+    def digest():
+        code, out, err = compare(old, new, call, scratch)
+        if code or err:
+            raise ValueError((code, err))
+        return out
+
+    previous = digest()
+    for name, before, after in [('items.rs', '{ OTHER }', '{ OTHER + 1 }'),
+                                ('items.json', '', ''),
+                                ('tables.toml', 'amount = 2', 'amount = 3')]:
+        file = cwd / name
+        text = file.read_text()
+        if name == 'items.json':
+            obj = json.loads(text)
+            row = next(row for row in obj['families'] if row['skillId'] == json.loads(args[i].split(':', 3)[3]))
+            row['benchmarkEdit'] = True
+            file.write_text(json.dumps(obj, ensure_ascii=False))
+        else:
+            if text.count(before) != 1:
+                raise ValueError(f'unexpected fixture: {file}')
+            file.write_text(text.replace(before, after))
+        current = digest()
+        if current == previous:
+            raise ValueError(f'edit to {name} did not affect digest')
+        previous = current
+    print('temporary function, JSON item, TOML table: 3/3 changed digests; 0 mismatches')
+
+
+def check_rss(old, new, calls, jobs, scratch):
+    def pair(call):
+        before = checked(old, call, scratch, True)[1]
+        after = checked(new, call, scratch, True)[1]
+        return after / before, before, after, call
+
+    ratio, before, after, call = max(mapped(pair, calls, jobs))
+    print(f'worst paired peak RSS: {ratio:.3f}x ({before} -> {after} KiB; {call})')
+    if ratio > 1.2:
+        raise ValueError('per-call peak RSS limit exceeded')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('corpus', type=Path)
@@ -125,6 +179,8 @@ def main():
     parser.add_argument('--jobs', type=int, default=len(os.sched_getaffinity(0)))
     parser.add_argument('--repeats', type=int, default=50)
     opts = parser.parse_args()
+    if min(opts.repeats, opts.jobs) < 1:
+        parser.error('--jobs and --repeats must be positive')
     root = opts.corpus.resolve()
     calls = inventory(root)
     unique = distinct(calls)
@@ -135,7 +191,9 @@ def main():
         if opts.compare:
             other = opts.compare.resolve()
             mapped(lambda c: compare(binary, other, c, scratch), calls, opts.jobs)
-            print(f'{len(calls)} comparisons, 0 mismatches')
+            print(f'{len(calls)} comparisons, 0 mismatches', flush=True)
+            modified_inputs(binary, other, calls, scratch)
+            check_rss(binary, other, unique, opts.jobs, scratch)
         else:
             bench(binary, unique, opts.jobs, opts.repeats, scratch)
 

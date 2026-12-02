@@ -649,3 +649,70 @@ fn existing_json_field_and_path_digests_are_unchanged() {
         );
     }
 }
+
+#[test]
+fn item_only_and_mixed_queries_agree_on_json_edge_cases() {
+    use rs_fn_fingerprint::fingerprint_json;
+
+    let source = r#"{"rows":false,"rows":[null,{},
+        {"id":9,"id":null,"data":{"a":0,"a":1}},
+        {"id":18446744073709551615},{"id":-9223372036854775808},
+        {"id":-0.0},{"id":1e0},{"id":"a\tb"},
+        {"id":{"a":[1,2],"a":[3],"b":0}},{"id":[4,5]}]}"#;
+    for predicate in [
+        "null",
+        "9",
+        "18446744073709551615",
+        "-9223372036854775808",
+        "-0.0",
+        "1",
+        "1.0",
+        r#""a\tb""#,
+        r#"{"b":0,"a":[3]}"#,
+        "[4,5]",
+    ] {
+        let q = format!("item:rows:id:{predicate}");
+        let borrowed = fingerprint_json(source, &[q.as_str()]).unwrap();
+        let mixed = fingerprint_json(source, &[q.as_str(), "path:missing"]).unwrap();
+        assert_eq!(borrowed[&q], mixed[&q], "{q}");
+    }
+    // Invalid unselected data must still be validated before query errors.
+    for bad in [
+        r#"{"rows":[],"else":1e999999}"#,
+        r#"{"rows":[],"other":"\ud800"}"#,
+    ] {
+        let items = fingerprint_json(bad, &["item:bad"])
+            .unwrap_err()
+            .to_string();
+        let full = fingerprint_json(bad, &["path:unused"])
+            .unwrap_err()
+            .to_string();
+        assert_eq!(items, full);
+    }
+}
+
+#[test]
+fn literal_paths_agree_with_inventory_globs() {
+    use rs_fn_fingerprint::fingerprint_json;
+
+    let source = r#"{"nodes":[{"00":1,"b.c":9},{"b":{"c":7}}],"nodes.2":8}"#;
+    for tail in [
+        "",
+        ".0",
+        ".0.00",
+        ".00",
+        ".01",
+        ".1.b.c",
+        ".0.b.c",
+        ".2",
+        ".18446744073709551616",
+        ".-0",
+    ] {
+        let literal = format!("one=path:nodes{tail}");
+        let glob = format!("one=path:[n]odes{tail}");
+        assert_eq!(
+            fingerprint_json(source, &[literal]).unwrap(),
+            fingerprint_json(source, &[glob]).unwrap()
+        );
+    }
+}
